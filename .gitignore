@@ -1,0 +1,19 @@
+# Personal learning notes (local only)
+NOTES.md
+
+# Python
+__pycache__/
+*.pyc
+
+# Virtual environment
+.venv/
+
+# Secrets
+.env
+
+# Local data (documents can be large or confidential)
+data/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
