@@ -17,3 +17,6 @@ data/
 # Tool caches
 .pytest_cache/
 .ruff_cache/
+
+# Interactive lesson pages (local only)
+notes/

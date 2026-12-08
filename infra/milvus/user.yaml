@@ -1,0 +1,5 @@
+# Overrides for Milvus's default milvus.yaml (Milvus loads user.yaml last).
+# Credentials come from environment variables in docker-compose.yml, not from this file.
+minio:
+  bucketName: milvus-data   # Milvus's own bucket inside our shared MinIO
+  rootPath: files

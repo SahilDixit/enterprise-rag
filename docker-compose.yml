@@ -1,0 +1,191 @@
+# Local infrastructure for the enterprise RAG platform.
+#
+# Isolation from other Docker projects on this machine:
+#   - Project name "enterprise-rag": every container, volume and network gets this prefix.
+#   - Own private network: other stacks' containers cannot reach these services.
+#   - Own named volumes: data is never shared with other projects.
+#   - Unique host ports, bound to 127.0.0.1 only (not reachable from the local network).
+#   - No fixed container_name, so names can never clash with another project.
+#
+# Usage (from this folder):
+#   docker compose up -d                 start Postgres, MinIO, etcd, Milvus
+#   docker compose --profile ui up -d    also start Attu (Milvus web UI)
+#   docker compose ps                    status and health
+#   docker compose down                  stop (data is kept in the volumes)
+
+name: enterprise-rag
+
+x-labels: &labels
+  com.enterprise-rag.stack: "enterprise-rag"
+
+services:
+  # ---------------------------------------------------------------- database
+  postgres:
+    image: pgvector/pgvector:pg18
+    labels: *labels
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT}:5432"
+    volumes:
+      # Postgres 18 images keep data under /var/lib/postgresql/<major>/docker
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks: [rag-net]
+
+  # ---------------------------------------------------------- object storage
+  minio:
+    # Milvus-maintained MinIO build, pinned to the version Milvus tests against.
+    image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
+    labels: *labels
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    command: minio server /minio_data --console-address ":9001"
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT}:9001"
+    volumes:
+      - miniodata:/minio_data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+    networks: [rag-net]
+
+  # One-shot job: create our application buckets, then exit.
+  minio-init:
+    image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
+    labels: *labels
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      BUCKETS: ${MINIO_BUCKET_RAW} ${MINIO_BUCKET_PARSED}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        for b in $$BUCKETS; do mc mb --ignore-existing "local/$$b"; done
+        mc ls local
+    restart: "no"
+    networks: [rag-net]
+
+  # ------------------------------------------------------------- vector DB
+  # Milvus needs etcd (metadata) and object storage (its data files).
+  # It uses OUR MinIO, with its own bucket (set in infra/milvus/user.yaml).
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.25
+    labels: *labels
+    environment:
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      - ETCD_SNAPSHOT_COUNT=50000
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    volumes:
+      - etcddata:/etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+    networks: [rag-net]
+
+  # One-shot job from Milvus's official setup: give the data volume to the milvus user.
+  milvus-volume-init:
+    image: milvusdb/milvus:v3.0.7
+    labels: *labels
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        uid="$$(id -u milvus)"
+        gid="$$(id -g milvus)"
+        marker="/var/lib/milvus/.milvus-volume-owner-$${uid}-$${gid}"
+        if [ ! -e "$${marker}" ]; then
+          chown -R "$${uid}:$${gid}" /var/lib/milvus
+          touch "$${marker}"
+          chown "$${uid}:$${gid}" "$${marker}"
+        fi
+    volumes:
+      - milvusdata:/var/lib/milvus
+
+  milvus:
+    image: milvusdb/milvus:v3.0.7
+    labels: *labels
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      MINIO_REGION: us-east-1
+      MINIO_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - milvusdata:/var/lib/milvus
+      - ./infra/milvus/user.yaml:/milvus/configs/user.yaml:ro
+    ports:
+      - "127.0.0.1:${MILVUS_PORT}:19530"
+      - "127.0.0.1:${MILVUS_HEALTH_PORT}:9091"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s
+      timeout: 20s
+      retries: 3
+    depends_on:
+      milvus-volume-init:
+        condition: service_completed_successfully
+      etcd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [rag-net]
+
+  # Optional web UI for Milvus: docker compose --profile ui up -d
+  attu:
+    image: zilliz/attu:v3.1.0
+    labels: *labels
+    profiles: ["ui"]
+    environment:
+      MILVUS_URL: milvus:19530
+    ports:
+      - "127.0.0.1:${ATTU_PORT}:3000"
+    depends_on:
+      milvus:
+        condition: service_healthy
+    networks: [rag-net]
+
+networks:
+  rag-net:
+    name: enterprise-rag-net
+
+volumes:
+  pgdata:
+    name: enterprise-rag-pgdata
+  miniodata:
+    name: enterprise-rag-miniodata
+  etcddata:
+    name: enterprise-rag-etcddata
+  milvusdata:
+    name: enterprise-rag-milvusdata
